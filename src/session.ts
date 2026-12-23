@@ -82,7 +82,9 @@ export interface ISession {
   accepted(): Promise<ISessionAccept>;
 
   /**
-   * Promise that resolves when the session is terminated.
+   * Promise that resolves when the session is terminated. Resolves with
+   * `dialog_lost` when the server does not know the call anymore, for example
+   * after reconnecting to another server.
    */
   terminated(): Promise<string | void>;
 
@@ -219,7 +221,7 @@ export class SessionImpl extends EventEmitter implements ISession {
           // The cancelled object is currently only used by an Invitation.
           // For instance when an incoming call is cancelled by the other
           // party or system (i.e. call completed elsewhere).
-          resolve(this.cancelled ? this.cancelled.reason : undefined);
+          resolve(this.terminatedReason || (this.cancelled ? this.cancelled.reason : undefined));
         }
       });
     });
@@ -298,17 +300,33 @@ export class SessionImpl extends EventEmitter implements ISession {
 
   public async reinvite(modifiers: SessionDescriptionHandlerModifiers = []): Promise<void> {
     await new Promise((resolve, reject) => {
-      this.session.invite(
-        this.makeInviteOptions({
-          onAccept: resolve,
-          onReject: reject,
-          onRejectThrow: reject,
-          onProgress: resolve,
-          onTrying: resolve,
-          sessionDescriptionHandlerModifiers: modifiers
-        })
-      );
+      this.session
+        .invite(
+          this.makeInviteOptions({
+            onAccept: resolve,
+            onReject: rejection => {
+              this.endWhenDialogIsLost(rejection.rejectCode);
+              reject(rejection);
+            },
+            onRejectThrow: reject,
+            onProgress: resolve,
+            onTrying: resolve,
+            sessionDescriptionHandlerModifiers: modifiers
+          })
+        )
+        // SIP.js refuses to send when another re-INVITE is still pending.
+        .catch(reject);
     });
+  }
+
+  /**
+   * Continue the call after the connection to the server was replaced.
+   */
+  public async revive(): Promise<void> {
+    this.rebuildSessionDescriptionHandler();
+    await this.reinvite(
+      this.holdState ? [this.session.sessionDescriptionHandler.holdModifier] : []
+    );
   }
 
   public hold(): Promise<boolean> {
@@ -343,6 +361,12 @@ export class SessionImpl extends EventEmitter implements ISession {
    * Reconfigure the WebRTC peerconnection.
    */
   public rebuildSessionDescriptionHandler() {
+    const previous: any = this.session.sessionDescriptionHandler;
+    if (previous) {
+      // SIP.js only closes the latest one when the call ends.
+      this.terminatedPromise.then(() => previous.close());
+    }
+
     (this.session as any)._sessionDescriptionHandler = undefined;
     (this.session as any).setupSessionDescriptionHandler();
   }
@@ -429,7 +453,7 @@ export class SessionImpl extends EventEmitter implements ISession {
     return {
       requestDelegate: {
         onAccept: () => {
-          this.status = SessionStatus.ACTIVE;
+          this.status = this.holdState ? SessionStatus.ON_HOLD : SessionStatus.ACTIVE;
           this.emit('statusUpdate', { id: this.id, status: this.status });
           this._remoteIdentity = this.extractRemoteIdentity();
           this.emit('remoteIdentityUpdate', this, this.remoteIdentity);
@@ -476,6 +500,18 @@ export class SessionImpl extends EventEmitter implements ISession {
     }
 
     return { phoneNumber, displayName };
+  }
+
+  /**
+   * A 481 means that the server does not know this call anymore, so nothing we
+   * send for it can work (RFC 3261 section 12.2.1.2).
+   */
+  private endWhenDialogIsLost(statusCode: number) {
+    if (statusCode === 481 && this.session.state === SessionState.Established) {
+      log.error('The server lost this call, ending it', this.constructor.name);
+      this.terminatedReason = 'dialog_lost';
+      this.bye();
+    }
   }
 
   private async setHoldState(flag: boolean) {
@@ -537,8 +573,9 @@ export class SessionImpl extends EventEmitter implements ISession {
           // Refer can be rejected with the following responses:
           // - 503: Service Unavailable (i.e. server can't handle one-legged transfers)
           // - 603: Declined
-          onReject: () => {
+          onReject: ({ message }: Core.IncomingResponse) => {
             log.info('Transferred session is rejected!', this.constructor.name);
+            this.endWhenDialogIsLost(message.statusCode);
             resolve(false);
           },
           onNotify: () => ({}) // To make sure the requestDelegate type is complete.

@@ -361,9 +361,10 @@ export class ClientImpl extends EventEmitter implements IClient {
     this.transport.delegate = options.transport.delegate;
 
     this.transport.on('reviveSessions', () => {
-      Object.values(this.sessions).forEach(async session => {
-        session.rebuildSessionDescriptionHandler();
-        await session.reinvite();
+      Object.values(this.sessions).forEach(session => {
+        session.revive().catch(e => {
+          log.error(`Could not revive session: ${e.rejectCode || e}`, this.constructor.name);
+        });
       });
     });
 
